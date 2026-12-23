@@ -9,6 +9,7 @@ const unread = ref({})
 const messageHandlers = new Set()
 const chatUpsertHandlers = new Set()
 const chatRemovedHandlers = new Set()
+const reconnectHandlers = new Set()
 
 function ensureSocket() {
   if (socket) return socket
@@ -18,7 +19,16 @@ function ensureSocket() {
     transports: ['websocket', 'polling'],
   })
 
-  socket.on('connect', () => { connected.value = true })
+  let connectedOnce = false
+  socket.on('connect', () => {
+    connected.value = true
+    // Anything sent while we were away was never delivered.
+    if (connectedOnce) {
+      typingByChat.value = {}
+      for (const h of reconnectHandlers) h()
+    }
+    connectedOnce = true
+  })
   socket.on('disconnect', () => { connected.value = false })
 
   socket.on('message:new', msg => {
@@ -74,6 +84,11 @@ export function useEchoSocket() {
     onUnmounted(() => chatRemovedHandlers.delete(handler))
   }
 
+  function onReconnect(handler) {
+    reconnectHandlers.add(handler)
+    onUnmounted(() => reconnectHandlers.delete(handler))
+  }
+
   const markRead = chatId => ensureSocket().emit('chat:read', { chatId })
   const startTyping = chatId => ensureSocket().emit('typing:start', { chatId })
   const stopTyping = chatId => ensureSocket().emit('typing:stop', { chatId })
@@ -88,6 +103,7 @@ export function useEchoSocket() {
     onMessage,
     onChatUpsert,
     onChatRemoved,
+    onReconnect,
     markRead,
     startTyping,
     stopTyping,

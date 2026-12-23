@@ -4,9 +4,20 @@ import Message from '../models/Message.js'
 import { requireAuth } from '../middleware/auth.js'
 import { unreadCounts, clearUnread, publishEvent } from '../realtime/redis.js'
 import { createMessage } from '../services/messageService.js'
+import { isId, parseNewChat, MessageError } from '../services/validate.js'
+import mongoose from 'mongoose'
 
 const router = Router()
 router.use(requireAuth)
+router.param('id', (req, res, next, id) =>
+  isId(id) ? next() : res.status(404).json({ error: 'Chat not found' }))
+
+// Names in system notices come from the DB; a client-supplied one could say anything.
+async function profileName(id, fallback) {
+  const doc = await mongoose.connection.db.collection('profiles')
+    .findOne({ _id: new mongoose.Types.ObjectId(String(id)) }, { projection: { name: 1 } })
+  return doc?.name || fallback
+}
 
 const me = req => req.profile.profileId
 const isAdmin = req => req.profile.role === 'admin'
@@ -38,7 +49,7 @@ const systemNotice = (chatId, text) =>
 router.get('/', async (req, res) => {
   const userId = me(req)
   const [chats, unread] = await Promise.all([
-    Chat.find({ members: userId }).sort({ lastMessageAt: -1, updatedAt: -1 }),
+    Chat.find({ members: userId }).sort({ lastMessageAt: -1, updatedAt: -1 }).lean(),
     unreadCounts(userId),
   ])
   res.json(chats.map(c => serializeChat(c, unread[String(c._id)] || 0)))
@@ -46,10 +57,16 @@ router.get('/', async (req, res) => {
 
 router.post('/', async (req, res) => {
   const userId = me(req)
-  const { kind = 'dm', title = '', members = [] } = req.body
-  const memberSet = [...new Set([userId, ...members].map(String))]
+  let input
+  try {
+    input = parseNewChat(req.body, userId)
+  } catch (err) {
+    if (!(err instanceof MessageError)) throw err
+    return res.status(err.status).json({ error: err.message })
+  }
+  const { kind, title, members: memberSet } = input
 
-  if (kind === 'dm' && memberSet.length === 2) {
+  if (kind === 'dm') {
     const existing = await Chat.findOne({ kind: 'dm', members: { $all: memberSet, $size: 2 } })
     if (existing) return res.json({ id: String(existing._id) })
   }
@@ -66,7 +83,7 @@ router.patch('/:id', async (req, res) => {
   if (chat.kind !== 'group') return res.status(400).json({ error: 'Only group chats can be renamed' })
   if (!canManage(chat, req)) return res.status(403).json({ error: 'Only the group creator or an admin can rename it' })
 
-  const title = String(req.body.title || '').trim()
+  const title = String(req.body?.title || '').trim().slice(0, 100)
   if (!title) return res.status(400).json({ error: 'Title is required' })
 
   chat.title = title
@@ -82,7 +99,9 @@ router.post('/:id/members', async (req, res) => {
   if (!isMember(chat, req)) return res.status(403).json({ error: 'Not a member of this chat' })
   if (chat.kind !== 'group') return res.status(400).json({ error: 'Can only add people to group chats' })
 
-  const toAdd = [...new Set((req.body.members || []).map(String))].filter(
+  const requested = req.body?.members ?? []
+  if (!Array.isArray(requested) || !requested.every(isId)) return res.status(400).json({ error: 'Invalid members' })
+  const toAdd = [...new Set(requested)].filter(
     id => !chat.members.some(m => m.equals(id))
   )
   if (!toAdd.length) return res.json(serializeChat(chat))
@@ -121,14 +140,14 @@ router.post('/:id/owner', async (req, res) => {
   if (chat.kind !== 'group') return res.status(400).json({ error: 'Not a group chat' })
   if (!canManage(chat, req)) return res.status(403).json({ error: 'Only the group admin or a Nucleus admin can transfer it' })
 
-  const { ownerId, ownerName } = req.body || {}
+  const { ownerId } = req.body || {}
   const target = ownerId && chat.members.find(m => m.equals(String(ownerId)))
   if (!target) return res.status(400).json({ error: 'Pick a member of this group' })
 
   chat.createdBy = target
   await chat.save()
   broadcastUpsert(chat)
-  await systemNotice(chat._id, `${req.profile.name} made ${ownerName || 'someone'} the group admin`)
+  await systemNotice(chat._id, `${req.profile.name} made ${await profileName(target, 'someone')} the group admin`)
   res.json(serializeChat(chat))
 })
 
@@ -161,8 +180,7 @@ router.post('/:id/leave', async (req, res) => {
   publishEvent('chat:removed', { chatId: String(chat._id), members: [String(meId)] })
   await systemNotice(chat._id, `${req.profile.name} left the group`)
   if (transferred) {
-    const { newOwnerName } = req.body || {}
-    await systemNotice(chat._id, `${newOwnerName || 'A member'} is now the group admin`)
+    await systemNotice(chat._id, `${await profileName(chat.createdBy, 'A member')} is now the group admin`)
   }
   res.json({ ok: true })
 })

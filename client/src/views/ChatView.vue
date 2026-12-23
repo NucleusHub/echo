@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, nextTick, onMounted, markRaw, provide } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, markRaw, provide } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppSidebar from '@core/AppSidebar.vue'
 import AppHeader from '@core/AppHeader.vue'
@@ -18,6 +18,7 @@ import { useI18n } from '@core/useI18n.js'
 import { api } from '@/api/echo.js'
 import { useEchoRegistry } from '@/composables/useEchoRegistry.js'
 import { useEchoSocket } from '@/composables/useEchoSocket.js'
+import { mergeMessages } from '@/utils/mergeMessages.js'
 import { COMPOSER_HANDLERS, RENDERERS_BY_TYPE } from '@/echo-integrations.js'
 import { Icon } from '@core/icons'
 import MessageSquareIcon from '@/assets/icons/message-square.svg?component'
@@ -38,7 +39,7 @@ const currentUserId = computed(() => (profile.value?._id ? String(profile.value.
 const { registry, load: loadRegistry, composerActions } = useEchoRegistry()
 const {
   typingByChat, unread, connected,
-  send, onMessage, onChatUpsert, onChatRemoved,
+  send, onMessage, onChatUpsert, onChatRemoved, onReconnect,
   markRead, startTyping, stopTyping, joinChat, leaveChat,
 } = useEchoSocket()
 
@@ -126,7 +127,11 @@ async function openChat(id) {
   chatListOpen.value = false
   router.replace(`/c/${id}`)
   joinChat(id)
-  messages.value = await api.history(id)
+  messages.value = []
+  const history = await api.history(id)
+  // A later click wins; don't show this chat's messages under another header.
+  if (activeId.value !== id) return
+  messages.value = mergeMessages(history, messages.value, id)
   markRead(id)
   unread.value = { ...unread.value, [id]: 0 }
   const target = pendingHighlight.value
@@ -149,18 +154,20 @@ async function focusMessage(id) {
   setTimeout(() => { if (highlightId.value === id) highlightId.value = null }, 2600)
 }
 
-async function startChat(p) {
+async function createChat(data) {
   if (creating.value) return
   creating.value = true
   try {
-    const { id } = await api.createChat({ kind: 'dm', members: [String(p._id)] })
+    const { id } = await api.createChat(data)
     showNewChat.value = false
+    closePeople()
     await loadChats()
     await openChat(id)
   } finally {
     creating.value = false
   }
 }
+const startChat = (p) => createChat({ kind: 'dm', members: [String(p._id)] })
 
 const ctxMenu = ref({ open: false, x: 0, y: 0, chat: null })
 function clampMenu(x, y, w = 190, h = 230) {
@@ -185,11 +192,7 @@ function closeNewMenu() {
 }
 
 async function createGroupFromModal({ title, memberIds }) {
-  if (!memberIds?.length) return
-  const { id } = await api.createChat({ kind: 'group', title, members: memberIds })
-  showNewChat.value = false
-  await loadChats()
-  await openChat(id)
+  if (memberIds?.length) await createChat({ kind: 'group', title, members: memberIds })
 }
 
 const profileName = id => profileMap.value[id]?.name || t('echo.someone')
@@ -219,10 +222,7 @@ async function submitPeople(pickedIds) {
     closePeople()
   } else {
     const members = [...new Set([...chat.members, ...pickedIds])].filter(id => id !== currentUserId.value)
-    const { id } = await api.createChat({ kind: 'group', members })
-    closePeople()
-    await loadChats()
-    await openChat(id)
+    await createChat({ kind: 'group', members })
   }
 }
 
@@ -326,15 +326,27 @@ async function pickCustom(selection) {
 }
 
 let typingTimer = null
-function onTyping() {
-  if (!activeId.value) return
-  startTyping(activeId.value)
+let typingIn = null
+function endTyping() {
   clearTimeout(typingTimer)
-  typingTimer = setTimeout(() => stopTyping(activeId.value), 1500)
+  if (typingIn) stopTyping(typingIn)
+  typingIn = null
 }
+function onTyping() {
+  const id = activeId.value
+  if (!id) return
+  if (typingIn !== id) {
+    endTyping()
+    typingIn = id
+    startTyping(id)
+  }
+  clearTimeout(typingTimer)
+  typingTimer = setTimeout(endTyping, 1500)
+}
+onUnmounted(endTyping)
 
 onMessage(msg => {
-  if (msg.chatId === activeId.value) {
+  if (msg.chatId === activeId.value && !messages.value.some(m => m.id === msg.id)) {
     messages.value = [...messages.value, msg]
     markRead(activeId.value)
     scrollToBottom()
@@ -369,6 +381,16 @@ onChatRemoved(chatId => {
     messages.value = []
     router.replace('/')
   }
+})
+
+onReconnect(async () => {
+  await loadChats()
+  const id = activeId.value
+  if (!id || !chats.value.some(c => c.id === id)) return
+  const history = await api.history(id)
+  if (activeId.value !== id) return
+  messages.value = mergeMessages(history, messages.value, id)
+  markRead(id)
 })
 
 watch(() => route.params.chatId, id => { if (id && id !== activeId.value) openChat(id) })

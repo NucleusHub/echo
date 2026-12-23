@@ -2,6 +2,7 @@ import { Router } from 'express'
 import Chat from '../models/Chat.js'
 import { requireAuth } from '../middleware/auth.js'
 import { history, createMessage, MessageError } from '../services/messageService.js'
+import { isId } from '../services/validate.js'
 
 const router = Router()
 router.use(requireAuth)
@@ -9,12 +10,12 @@ router.use(requireAuth)
 const me = req => req.profile.profileId
 
 async function assertMember(req, res, chatId) {
-  const chat = await Chat.findById(chatId).select('members')
+  const chat = isId(chatId) && await Chat.findById(chatId).select('members').lean()
   if (!chat) {
     res.status(404).json({ error: 'Chat not found' })
     return false
   }
-  if (!chat.members.some(m => m.equals(me(req)))) {
+  if (!chat.members.some(m => String(m) === String(me(req)))) {
     res.status(403).json({ error: 'Not a member of this chat' })
     return false
   }
@@ -24,7 +25,12 @@ async function assertMember(req, res, chatId) {
 router.get('/:chatId', async (req, res) => {
   if (!(await assertMember(req, res, req.params.chatId))) return
   const { before, limit } = req.query
-  res.json(await history(req.params.chatId, { before, limit: Number(limit) || 50 }))
+  try {
+    res.json(await history(req.params.chatId, { before, limit: Number(limit) || 50 }))
+  } catch (err) {
+    if (!(err instanceof MessageError)) throw err
+    res.status(err.status).json({ error: err.message })
+  }
 })
 
 router.post('/:chatId', async (req, res) => {
@@ -33,8 +39,8 @@ router.post('/:chatId', async (req, res) => {
     const msg = await createMessage({
       chatId: req.params.chatId,
       senderId: me(req),
-      type: req.body.type || 'text',
-      payload: req.body.payload || {},
+      type: req.body?.type || 'text',
+      payload: req.body?.payload || {},
     })
     res.status(201).json(msg)
   } catch (err) {

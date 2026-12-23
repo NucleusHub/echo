@@ -2,13 +2,9 @@ import Message from '../models/Message.js'
 import Chat from '../models/Chat.js'
 import { registry } from '../registry/echoRegistry.js'
 import { publishEvent, incrUnread } from '../realtime/redis.js'
+import { MessageError, checkMessage, isId } from './validate.js'
 
-export class MessageError extends Error {
-  constructor(message, status = 400) {
-    super(message)
-    this.status = status
-  }
-}
+export { MessageError }
 
 function preview(type, payload) {
   if (type === 'text' || type === 'system') return String(payload?.text ?? '').slice(0, 120)
@@ -16,6 +12,8 @@ function preview(type, payload) {
 }
 
 export async function createMessage({ chatId, senderId, type = 'text', payload = {} }) {
+  checkMessage({ type, payload, senderId })
+  if (!isId(String(chatId))) throw new MessageError('Chat not found', 404)
   if (!registry.isKnownType(type)) {
     throw new MessageError(`Unknown message type "${type}" — no app registered it`, 422)
   }
@@ -55,7 +53,8 @@ export function serialize(m) {
     chatId: String(m.chatId),
     senderId: m.senderId ? String(m.senderId) : null,
     type: m.type,
-    payload: m.payload,
+    // Mongoose doesn't store an empty object.
+    payload: m.payload ?? {},
     sourceApp: m.sourceApp,
     createdAt: m.createdAt,
     editedAt: m.editedAt,
@@ -64,7 +63,11 @@ export function serialize(m) {
 
 export async function history(chatId, { before, limit = 50 } = {}) {
   const q = { chatId, deletedAt: null }
-  if (before) q.createdAt = { $lt: new Date(before) }
-  const docs = await Message.find(q).sort({ createdAt: -1 }).limit(Math.min(limit, 100))
+  if (before) {
+    const d = new Date(before)
+    if (Number.isNaN(d.getTime())) throw new MessageError('Invalid "before" date')
+    q.createdAt = { $lt: d }
+  }
+  const docs = await Message.find(q).sort({ createdAt: -1 }).limit(Math.min(Math.max(limit, 1), 100)).lean()
   return docs.reverse().map(serialize)
 }
